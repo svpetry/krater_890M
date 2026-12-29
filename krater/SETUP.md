@@ -1,8 +1,30 @@
 # Setting Krater up
 
-For Windows 11 with an RX 7900 XTX. All commands run in PowerShell from the repository folder. Everything Krater installs stays in that folder: `.rocm` (SDK), `.venv` (server packages), `build`, `bin`, `models`, `conversations`. Deleting the folder removes it.
+For Windows 11. All commands run in PowerShell from the repository folder. Everything Krater installs stays in that folder: `.rocm` (SDK), `.venv` (server packages), `build`, `bin`, `models`, `conversations`.
 
 Choose a short path without spaces, such as `D:\krater`: the SDK contains long file names.
+
+## Radeon 890M
+
+Install the prerequisites in [Tools](#1-tools). Allow about 85 GB of free disk space during setup; `models.py` downloads the NVFP4 pack and writes a second pack containing Krater's DFlash 2 drafter.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File krater\install.ps1
+.venv\Scripts\python.exe krater\models.py qwen4 --port 1400
+powershell -ExecutionPolicy Bypass -File krater\start.ps1
+```
+
+The default build on `gfx1150` includes Qwen4 only. The launcher checks that just the `gfx1150` adapter is visible to the engine, even when a discrete GPU is also installed. If another server is already listening on port 1400, stop it before starting Krater.
+
+Use `http://127.0.0.1:1400/v1` with model `qwen4-128k`. The model loads on the first request. For a benchmark with this server:
+
+```powershell
+.venv\Scripts\python.exe krater\bench.py qwen4-128k --url http://127.0.0.1:1400
+```
+
+## RX 7900 XTX
+
+The settings and benchmark expectations below are for the discrete `gfx1100` card. Use a separate working copy if you also set up the 890M; each target uses its own ROCm library wheels.
 
 ## 1. Tools
 
@@ -22,14 +44,14 @@ Open a new PowerShell window afterwards. A separate HIP SDK or ROCm installation
 ## 2. SDK, packages and build
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File krater\install.ps1
+powershell -ExecutionPolicy Bypass -File krater\install.ps1 -Arch gfx1100
 ```
 
 1. Installs AMD's ROCm SDK 7.10.0 wheels for `gfx110X` into `.rocm` (about 9 GB) and unpacks the compiler.
 2. Installs the server's packages into `.venv`.
 3. Builds `bin\basalt.exe` and copies the SDK's `amdhip64_7.dll` beside it. That copy matters: Windows may have another version of the DLL in `System32`.
 
-The compiler prints many warnings; only `error:` counts. If the PC runs out of memory while building, use `-Jobs 6`. To build again after a code change, run `powershell -ExecutionPolicy Bypass -File krater\build.ps1`.
+The compiler prints many warnings; only `error:` counts. If the PC runs out of memory while building, use `-Jobs 6`. To build again after a code change, run `powershell -ExecutionPolicy Bypass -File krater\build.ps1 -Arch gfx1100`.
 
 ## 3. Models
 
@@ -50,7 +72,7 @@ An interrupted download continues when you run the command again.
 ## 4. Start and check
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File krater\start.ps1
+powershell -ExecutionPolicy Bypass -File krater\start.ps1 -Arch gfx1100
 ```
 
 The first line names the HIP device in use. A Ryzen's integrated graphics often is device 0, so the script looks for the `gfx1100` card and shows HIP only that one. With two such cards, choose with `-Device N`.

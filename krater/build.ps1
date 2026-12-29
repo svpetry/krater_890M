@@ -1,15 +1,20 @@
-# Builds the engine (bin\basalt.exe) for the RX 7900 XTX. install.ps1 calls this; run it alone after changing code.
+# Builds the engine (bin\basalt.exe). install.ps1 calls this; run it alone after changing code.
 #   powershell -ExecutionPolicy Bypass -File krater\build.ps1 [-Rocm DIR] [-Jobs 12] [-Targets basalt,basalt-bench]
 param(
     [string]$Rocm = "",
     [int]$Jobs = 12,
     [string[]]$Targets = @("basalt", "basalt-device"),
-    [switch]$ConfigureOnly
+    [switch]$ConfigureOnly,
+    [ValidateSet("gfx1150", "gfx1100")][string]$Arch = "gfx1150",
+    [string]$Models = ""
 )
 $ErrorActionPreference = "Stop"
 $Targets = $Targets -split ","   # -File hands a list over as one string
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $Rocm) { $Rocm = Join-Path $repo ".rocm" }
+if (-not $Models) {
+    $Models = if ($Arch -eq "gfx1150") { "qwen4exp" } else { "all" }
+}
 $sdk = Join-Path $Rocm "Lib\site-packages\_rocm_sdk_devel"
 if (-not (Test-Path "$sdk\lib\llvm\bin\clang++.exe")) { throw "No ROCm SDK in $sdk. Run krater\install.ps1 first." }
 
@@ -39,8 +44,8 @@ $build = Join-Path $repo "build"
 $options = @(
     "-S", $repo, "-B", $build, "-G", "Ninja",
     "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=ON",
-    "-DBASALT_BACKEND=HIP", "-DBASALT_MODELS=all", "-DBASALT_HIP_ARCHES=gfx1100",
-    "-DCMAKE_HIP_ARCHITECTURES=gfx1100", "-DHIP_PLATFORM=amd", "-DCMAKE_HIP_PLATFORM=amd",
+    "-DBASALT_BACKEND=HIP", "-DBASALT_MODELS=$Models", "-DBASALT_HIP_ARCHES=$Arch",
+    "-DCMAKE_HIP_ARCHITECTURES=$Arch", "-DHIP_PLATFORM=amd", "-DCMAKE_HIP_PLATFORM=amd",
     "-DCMAKE_HIP_COMPILER_ROCM_ROOT=$r",
     "-DCMAKE_HIP_FLAGS=--rocm-path=$r --rocm-device-lib-path=$bitcode",
     "-DCMAKE_C_COMPILER=$r/lib/llvm/bin/clang.exe",

@@ -1,5 +1,7 @@
 # Krater
 
+This fork adds a Windows build and launcher for the Radeon 890M (`gfx1150`). It serves Qwen4-35B-A3B NVFP4 with DFlash 2 on `http://127.0.0.1:1400/v1`. See the [Radeon 890M setup](krater/SETUP.md#radeon-890m) for commands. The RX 7900 XTX benchmarks below are from upstream Krater.
+
 <p>
   <img src="https://img.shields.io/badge/GPU-RX%207900%20XTX-ED1C24?logo=amd" alt="GPU: RX 7900 XTX">
   <img src="https://img.shields.io/badge/OS-Windows%2011-0078D4" alt="OS: Windows 11">
@@ -16,7 +18,7 @@ Forked from [Caldera](https://github.com/yassinsolim/caldera), the AMD port of [
 </p>
 
 > [!NOTE]
-> This project is provided as is and is not actively maintained. For other Radeon GPUs or Linux, use [Caldera](https://github.com/yassinsolim/caldera).
+> For Radeon GPUs other than the 890M and RX 7900 XTX, or for Linux, see [Caldera](https://github.com/yassinsolim/caldera).
 
 ## Features
 
@@ -44,7 +46,7 @@ Quantization formats differ between the engines for Qwen4 and Muse Glimmer. See 
 
 ## Requirements
 
-- AMD Radeon RX 7900 XTX (24 GB) with a current Adrenalin driver
+- AMD Radeon 890M or RX 7900 XTX (24 GB) with a current Adrenalin driver
 - Windows 11
 - 64 GB of system RAM
 - [Python](https://www.python.org/downloads/) 3.12 or newer (64-bit) and [Git](https://git-scm.com)
@@ -58,20 +60,20 @@ Other `gfx1100` cards and smaller amounts of RAM are untested.
 Run in PowerShell:
 
 ```powershell
-git clone https://github.com/syntstar/krater.git
-cd krater
+git clone https://github.com/svpetry/krater_890M.git
+cd krater_890M
 
 # Install the ROCm SDK and Python packages into this folder and build the engine
 powershell -ExecutionPolicy Bypass -File krater\install.ps1
 
 # Download and prepare a model
-.venv\Scripts\python.exe krater\models.py qwen4
+.venv\Scripts\python.exe krater\models.py qwen4 --port 1400
 
 # Start the server
 powershell -ExecutionPolicy Bypass -File krater\start.ps1
 ```
 
-Open `http://127.0.0.1:8085` for the web chat. Close other programs that use the GPU before the model loads: Qwen4 reaches full speed only when all of its experts fit in VRAM.
+Open `http://127.0.0.1:1400` for the web chat. Close other programs that use the GPU before the model loads: Qwen4 reaches full speed when all of its experts fit in GPU-accessible memory. For the RX 7900 XTX, follow the [discrete GPU setup](krater/SETUP.md#rx-7900-xtx).
 
 To stop the server, run `krater\stop.ps1` the same way. The [setup guide](krater/SETUP.md) covers each step and troubleshooting.
 
@@ -90,11 +92,11 @@ All models support image input. The Qwen4 models temporarily need twice the list
 
 ## API
 
-Use any OpenAI-compatible client with the base URL `http://127.0.0.1:8085/v1`, any API key and a preset name as the model:
+Use any OpenAI-compatible client with the base URL `http://127.0.0.1:1400/v1`, any API key and a preset name as the model:
 
 ```powershell
 $body = @{ model = "qwen4-128k"; messages = @(@{ role = "user"; content = "Hello!" }) } | ConvertTo-Json -Depth 5
-(Invoke-RestMethod http://127.0.0.1:8085/v1/chat/completions -Method Post -ContentType "application/json" -Body $body).choices[0].message.content
+(Invoke-RestMethod http://127.0.0.1:1400/v1/chat/completions -Method Post -ContentType "application/json" -Body $body).choices[0].message.content
 ```
 
 The Anthropic Messages API is available at `/v1/messages`. An example configuration for the [pi](https://github.com/earendil-works/pi) coding agent is in [krater/pi-models.example.json](krater/pi-models.example.json).

@@ -1,11 +1,16 @@
 # Sets Krater up on Windows: ROCm SDK and server packages in two Python environments inside this folder, then the build.
 #   powershell -ExecutionPolicy Bypass -File krater\install.ps1 [-Python PATH] [-Rocm DIR] [-Jobs 12]
 # Nothing is installed system-wide. Safe to run again: finished steps are skipped or repeated without harm.
-param([string]$Python = "", [string]$Rocm = "", [int]$Jobs = 12)
+param(
+    [string]$Python = "", [string]$Rocm = "", [int]$Jobs = 12,
+    [ValidateSet("gfx1150", "gfx1100")][string]$Arch = "gfx1150",
+    [string]$Models = ""
+)
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $Rocm) { $Rocm = Join-Path $repo ".rocm" }
-$index = "https://repo.amd.com/rocm/whl/gfx110X-dgpu/"
+$wheelTarget = if ($Arch -eq "gfx1150") { "gfx1150" } else { "gfx110X-dgpu" }
+$index = "https://repo.amd.com/rocm/whl/$wheelTarget/"
 $version = "7.10.0"
 
 function Invoke-Tool([string]$Exe, [string[]]$Arguments) {
@@ -38,5 +43,6 @@ if (-not (Test-Path "$repo\.venv\Scripts\python.exe")) { Invoke-Tool $Python @("
 Invoke-Tool "$repo\.venv\Scripts\python.exe" @("-m", "pip", "install", "-r", "$repo\requirements.txt", "huggingface_hub==2.8.0")
 
 Write-Host "== 3/3  Building the engine"
-& "$PSScriptRoot\build.ps1" -Rocm $Rocm -Jobs $Jobs
-Write-Host "`nDone. Next: .venv\Scripts\python.exe krater\models.py qwen4"
+& "$PSScriptRoot\build.ps1" -Rocm $Rocm -Jobs $Jobs -Arch $Arch -Models $Models
+$port = if ($Arch -eq "gfx1150") { 1400 } else { 8085 }
+Write-Host "`nDone. Next: .venv\Scripts\python.exe krater\models.py qwen4 --port $port"
