@@ -2,7 +2,13 @@
 
 Krater is based on Caldera commit `b1a4e80`.
 
+## Radeon 890M fork
+
+Krater 890M targets Qwen4-35B-A3B on the integrated Radeon 890M under Windows. It builds the HIP kernels for `gfx1150`, isolates the integrated adapter on multi-GPU systems, and uses the NVFP4 pack with Krater's merged DFlash 2 drafter. On the tested 64 GB system, the engine kept all 10,240 experts GPU-accessible and skipped the duplicate host copy. See the [890M setup and benchmark](../../krater/SETUP.md#radeon-890m).
+
 ## Optimizations
+
+The following changes are inherited from upstream Krater, which targeted the RX 7900 XTX.
 
 - **RDNA 3 kernels:** kernels translated from CUDA are replaced by native `gfx1100` versions that use WMMA and fit the card's cache sizes. This covers attention, dense products, experts, output head and vision encoder.
 - **Fewer dispatches:** chains of small kernels are merged, because launching a kernel is expensive on Windows.

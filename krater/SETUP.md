@@ -14,7 +14,7 @@ powershell -ExecutionPolicy Bypass -File krater\install.ps1
 powershell -ExecutionPolicy Bypass -File krater\start.ps1
 ```
 
-The default build on `gfx1150` includes Qwen4 only. The launcher checks that just the `gfx1150` adapter is visible to the engine, even when a discrete GPU is also installed. If another server is already listening on port 1400, stop it before starting Krater.
+Krater 890M is optimized for the integrated Radeon 890M on Windows. The default build targets `gfx1150` and includes Qwen4 only. The launcher checks that just the `gfx1150` adapter is visible to the engine, even when a discrete GPU is also installed. When all experts fit in GPU-accessible shared memory, the engine skips the duplicate host copy. If another server is already listening on port 1400, stop it before starting Krater.
 
 Use `http://127.0.0.1:1400/v1` with model `qwen4-128k`. The model loads on the first request. For a benchmark with this server:
 

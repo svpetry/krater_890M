@@ -1,17 +1,15 @@
-# Krater
+# Krater 890M
 
-This fork adds a Windows build and launcher for the Radeon 890M (`gfx1150`). It serves Qwen4-35B-A3B NVFP4 with DFlash 2 on `http://127.0.0.1:1400/v1`. See the [Radeon 890M setup](krater/SETUP.md#radeon-890m) for commands. The RX 7900 XTX benchmarks below are from upstream Krater.
+Krater 890M is a fork of [Krater](https://github.com/syntstar/krater) optimized for Qwen4-35B-A3B inference on the integrated AMD Radeon 890M (`gfx1150`) under Windows 11. It builds Krater's HIP kernels for the 890M, selects that adapter even when a discrete GPU is installed, and serves the NVFP4 model with a merged DFlash 2 drafter at `http://127.0.0.1:1400/v1`. See the [Radeon 890M setup](krater/SETUP.md#radeon-890m).
 
 <p>
-  <img src="https://img.shields.io/badge/GPU-RX%207900%20XTX-ED1C24?logo=amd" alt="GPU: RX 7900 XTX">
+  <img src="https://img.shields.io/badge/GPU-Radeon%20890M-ED1C24?logo=amd" alt="GPU: Radeon 890M">
   <img src="https://img.shields.io/badge/OS-Windows%2011-0078D4" alt="OS: Windows 11">
   <img src="https://img.shields.io/badge/ROCm-7.10.0-555555" alt="ROCm 7.10.0">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
 </p>
 
-Krater is a local inference engine and OpenAI-compatible server for large language models, optimized for the AMD Radeon RX 7900 XTX on Windows. It runs Qwen4-35B-A3B, Mistral 5 Nano 95B and Muse Glimmer 1.5 30B with 4-bit weights, speculative decoding, image input and up to 256K context.
-
-Forked from [Caldera](https://github.com/yassinsolim/caldera), the AMD port of [Basalt](https://github.com/jesdga95/basalt).
+Upstream Krater targets the RX 7900 XTX and is based on [Caldera](https://github.com/yassinsolim/caldera), the AMD port of [Basalt](https://github.com/jesdga95/basalt).
 
 <p align="center">
   <a href="docs/krater/demo.mp4"><img src="docs/krater/demo.jpg" alt="Krater and llama.cpp generating the same program side by side" width="760"></a>
@@ -22,14 +20,27 @@ Forked from [Caldera](https://github.com/yassinsolim/caldera), the AMD port of [
 
 ## Features
 
-- **Native RDNA 3 kernels:** WMMA implementations of attention, dense and expert layers, output head and vision encoder for `gfx1100`.
-- **Speculative decoding:** tuned DFlash 2 and MTP/EAGLE-3 drafters, enabled by default.
-- **Hybrid GPU and CPU inference:** runs the 95B Mistral 5 Nano on a 24 GB card, with the remaining experts in system RAM.
+- **Native RDNA kernels:** the `gfx1150` build uses WMMA for Qwen4 inference.
+- **Speculative decoding:** the default Qwen4 NVFP4 pack uses Krater's merged DFlash 2 drafter.
+- **Unified memory:** on the tested 64 GB system, the 890M kept all 10,240 Qwen4 experts GPU-accessible without a duplicate RAM copy.
 - **OpenAI and Anthropic APIs:** streaming, tool calls, reasoning levels and images, plus a built-in web chat.
 - **Conversation cache:** long chats continue without being processed again, even after a restart.
 - **Scripted setup:** installs the toolchain into the repository folder, builds the engine, and downloads and verifies the models.
 
 ## Benchmarks
+
+### Radeon 890M
+
+Qwen4-35B-A3B, Ryzen AI 9 HX 370, 64 GB RAM, Windows 11. Generation is the average across six prompts; time to first token (TTFT) is for a 25,536-token prompt.
+
+| Engine | Generation (tok/s) | Prompt (tok/s) | TTFT |
+| --- | ---: | ---: | ---: |
+| **Krater 890M** | **47.7** | **855** | **29.9 s** |
+| llama.cpp ROCm | 18.6 | 353 | 72.3 s |
+
+Krater generated at **2.6×** llama.cpp's rate on this system. Both found the hidden number in the long prompt. See the [test settings](krater/SETUP.md#radeon-890m) for the quantization and context used by each engine.
+
+### RX 7900 XTX (upstream Krater)
 
 RX 7900 XTX, Ryzen 7 9800X3D, 64 GB DDR5-6400, Windows 11, single request, 128K context. Prompt speed and time to first token (TTFT) are measured with a prompt of about 25K tokens.
 
@@ -80,6 +91,8 @@ To stop the server, run `krater\stop.ps1` the same way. The [setup guide](krater
 **Coding agents:** open the repository and ask the agent to read [AGENTS.md](AGENTS.md) and set up Krater.
 
 ## Models
+
+The default 890M build serves Qwen4. The table also lists models available in the inherited RX 7900 XTX build.
 
 | Model | `models.py` name | Presets | Pack | Disk space | License |
 | --- | --- | --- | --- | ---: | --- |
