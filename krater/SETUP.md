@@ -22,6 +22,8 @@ Use `http://127.0.0.1:1400/v1` with model `qwen4-128k`. The model loads on the f
 .venv\Scripts\python.exe krater\bench.py qwen4-128k --url http://127.0.0.1:1400
 ```
 
+On a Ryzen AI 9 HX 370 with 64 GB RAM, the 890M averaged **47.7 generated tokens/s** in Krater versus **18.6 tokens/s** in llama.cpp ROCm b13791, across the same six prompts capped at 192 generated tokens each. The 25,536-token retrieval prompt took **29.9 s** to first token in Krater and **72.3 s** in llama.cpp; both found the hidden number. Krater used NVFP4 with its merged DFlash 2 drafter at 128K context; llama.cpp used the Unsloth UD-Q4_K_M GGUF at 64K context.
+
 ## RX 7900 XTX
 
 The settings and benchmark expectations below are for the discrete `gfx1100` card. Use a separate working copy if you also set up the 890M; each target uses its own ROCm library wheels.
