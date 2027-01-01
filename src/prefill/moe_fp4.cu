@@ -10,6 +10,8 @@
 #include "basalt/kernels/f16_bits.hpp"
 
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+#include "basalt/gpu/gfx11_wmma.hpp"
+#include "krater_rows.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -27,6 +29,13 @@ __device__ __forceinline__ float e2m1_lut(uint8_t nib) {
 __device__ __forceinline__ uint8_t f32_to_e2m1(float v) {
     const uint8_t sign = (v < 0.0f) ? 8u : 0u;
     const float a = fabsf(v);
+#if defined(__gfx1150__)
+    // Normal codes retain one mantissa bit, rounded up at the midpoint. The two
+    // subnormal thresholds are different. Avoid a divergent ladder per value.
+    const int rounded = (int) ((__float_as_uint(a) + 0x00200000u) >> 22) - 252;
+    const int normal = min(7, max(2, rounded));
+    return sign | (a < 0.75f ? (int) (a >= 0.25f) : normal);
+#else
     uint8_t c;
     if (a < 0.25f) c = 0;
     else if (a < 0.75f) c = 1;
@@ -37,6 +46,7 @@ __device__ __forceinline__ uint8_t f32_to_e2m1(float v) {
     else if (a < 5.0f) c = 6;
     else c = 7;
     return sign | c;
+#endif
 }
 __device__ __forceinline__ float ue4m3_to_f32(uint8_t b) {
     const uint32_t u = uint32_t(b) & 0x7Fu;
@@ -2039,6 +2049,8 @@ __global__ __launch_bounds__(128) void quantize_tiled_batch_bf16_kernel(
     }
 }
 
+#include "krater_fp4.cuh"
+
 bool is_gfx12_device() {
     static int cached = -1;
     if (cached >= 0) return cached != 0;
@@ -2078,6 +2090,12 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
 }
 void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
     if (tokens <= 0) return;
+    if (cols == 2048 && ld == cols && !(((uintptr_t) x | (uintptr_t) a4) & 15u) && krater::rows_enabled()) {
+        auto* codes = static_cast<uint8_t*>(a4);
+        kr_fp4_input_kernel<<<(unsigned) tokens, 128, 0, (cudaStream_t) stream>>>(
+            x, codes, codes + tok_scale_off(tokens, cols), gs);
+        return;
+    }
     quantize_tokens_kernel<1><<<(unsigned) tokens, 256, 0, (cudaStream_t) stream>>>(
         x, tokens, cols, ld, static_cast<uint8_t*>(a4), gs, false);
 }
@@ -4212,6 +4230,7 @@ bool tma_fits(int n_embd, int ff) { return is_wmma_device() && (n_embd % 64 == 0
 void run_batch(const Batch& b, void* stream) {
     if (b.n <= 0 || b.total_rows <= 0) return;
     if (is_wmma_device()) {
+        if (kr_fp4_batch(b, (cudaStream_t) stream)) return;
         const unsigned max_tiles = (unsigned)((b.total_rows + kTileTokens - 1) / kTileTokens + b.n);
         if (is_gfx12_device() && b.blk_off != nullptr) {
             const unsigned max_blks = (unsigned)((b.total_rows + 2 * kTileTokens - 1) / (2 * kTileTokens) + b.n);

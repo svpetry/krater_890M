@@ -1,6 +1,7 @@
 // src/kernels/cuda/krater_mix.cu - Krater (gfx11): see krater_mix.hpp.
 #include "basalt/kernels/krater_mix.hpp"
 #include "basalt/gpu/runtime.hpp"
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/log.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -191,7 +192,13 @@ static void launch(const Args& a, int T, void* stream) {
 
 // BASALT_KRATER_MIXP: a row's blocks, 2, 4 or 8
 void run(const Args& a, int T, void* stream) {
-    static const int p = [] { const char* e = std::getenv("BASALT_KRATER_MIXP"); return e != nullptr ? std::atoi(e) : 8; }();
+    static const int override_p = [] { const char* e = std::getenv("BASALT_KRATER_MIXP"); return e ? std::atoi(e) : 0; }();
+    int p = override_p;
+#if defined(BASALT_BACKEND_HIP)
+    // At the drafter's full eight rows, two blocks per row already keep
+    // the 890M occupied and avoid six redundant residual normalizations.
+    if (!p && T == 8 && gpu::is_gfx1150()) p = 2;
+#endif
     if (p == 2) launch<2>(a, T, stream);
     else if (p == 4) launch<4>(a, T, stream);
     else launch<8>(a, T, stream);

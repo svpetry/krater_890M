@@ -9,6 +9,9 @@
 #include "basalt/kernels/q8_1_fm.cuh"
 
 #include "basalt/gpu/runtime.hpp"
+#if defined(BASALT_BACKEND_HIP)
+#include "basalt/gpu/gfx11_wmma.hpp"
+#endif
 #if !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
 #endif

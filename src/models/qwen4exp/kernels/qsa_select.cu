@@ -8,6 +8,9 @@
 #include "smem_opt_in.cuh"
 
 #include "basalt/gpu/runtime.hpp"
+#if defined(BASALT_BACKEND_HIP)
+#include "basalt/gpu/gfx11_wmma.hpp"
+#endif
 #include "basalt/gpu/hip_mma.cuh"
 
 #include <atomic>
@@ -627,6 +630,9 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int64_t width
     if (lane == 0) { digit = d; above_digit = ca; }
 }
 
+#if defined(BASALT_BACKEND_HIP)
+#include "krater_topk.inc"
+#endif
 template <int PER>
 __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __restrict__ scores,
                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
@@ -1379,11 +1385,18 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
         const dim3 g((unsigned) gx);
         const auto go = [&](auto kernel, dim3 grid) {
             launch_pdl(kernel, grid, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps,
-                       (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
+                        (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
         };
         if (nq == 1) go(block_scores_rg_kernel<1, 0>, g);
         else if (nq <= 2) go(block_scores_rg_kernel<2, 0>, g);
         else if (nq <= 4) go(block_scores_rg_kernel<4, 0>, g);
+#if defined(BASALT_BACKEND_HIP)
+        // Share each key across the entire window on the 890M. Four CTAs
+        // per WGP hide the next key load without staging it through LDS.
+        else if (static const bool wide = [] { const char* e = std::getenv("BASALT_KRATER_QSC"); return !e || std::atoi(e) != 0; }();
+                 wide && gpu::is_gfx1150())
+            go(block_scores_rg_kernel<8, 0>, dim3(32));
+#endif
         else {   // rows of four queries side by side, the grid's CTAs split between them, reading the same key rows: each
                  // lane keeps four rows in flight
             const unsigned rows = (unsigned) ((nq + 3) / 4);
@@ -1605,6 +1618,12 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
         std::exit(1);
     }
+#if defined(BASALT_BACKEND_HIP)
+    static const bool kt = [] { const char* e = std::getenv("BASALT_KRATER_QTK"); return !e || std::atoi(e) != 0; }();
+    if (kt && reach <= fit && s.idx_top_k == 2048 && gpu::is_gfx1150())
+        kr_top_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    else
+#endif
     if (reach > fit)   // past the register kernel's reach
         block_topk_wide_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     else

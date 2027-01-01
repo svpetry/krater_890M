@@ -21,6 +21,7 @@
 #include "basalt/gpu/runtime.hpp"
 #if defined(__HIPCC__)
 #include "basalt/gpu/hip_mma.cuh"
+#include "basalt/gpu/gfx11_wmma.hpp"
 #elif !defined(BASALT_BACKEND_HIP)
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>

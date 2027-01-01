@@ -31,14 +31,16 @@ Upstream Krater targets the RX 7900 XTX and is based on [Caldera](https://github
 
 ### Radeon 890M
 
-Qwen4-35B-A3B, Ryzen AI 9 HX 370, 64 GB RAM, Windows 11. Generation is the average across six prompts; time to first token (TTFT) is for a 25,536-token prompt.
+Qwen4-35B-A3B NVFP4 with DFlash 2, 128K context and int8 KV on a Ryzen AI 9 HX 370 with 64 GB RAM, Windows 11. Both Krater builds ran the same six generation tasks (192 tokens each) and a 25,537-token retrieval prompt after warm-up. Prompt speed is the prompt length divided by client time to first token (TTFT).
 
 | Engine | Generation (tok/s) | Prompt (tok/s) | TTFT |
 | --- | ---: | ---: | ---: |
-| **Krater 890M** | **47.7** | **855** | **29.9 s** |
-| llama.cpp ROCm | 18.6 | 353 | 72.3 s |
+| **Krater 890M** | **48.5** | **1,347** | **18.96 s** |
+| Krater 890M before tuning (`d53f3fb`) | 47.7 | 869 | 29.38 s |
 
-Krater generated at **2.6×** llama.cpp's rate on this system. Both found the hidden number in the long prompt. See the [test settings](krater/SETUP.md#radeon-890m) for the quantization and context used by each engine.
+The optimized build returned the first token **10.42 seconds sooner** on the long prompt. Both builds returned identical answers on three retrieval prompts and four short checks. Sampled text varied on three generation tasks, so treat the small generation difference as indicative. See the [benchmark command and kernel settings](krater/SETUP.md#radeon-890m).
+
+For comparison, an earlier run of llama.cpp ROCm b13791 with the Unsloth UD-Q4_K_M GGUF at 64K context measured 18.6 generated tok/s and 353 prompt tok/s. It found the hidden number in a 25,536-token prompt with a TTFT of 72.3 s.
 
 ### RX 7900 XTX (upstream Krater)
 

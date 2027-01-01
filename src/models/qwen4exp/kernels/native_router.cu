@@ -25,12 +25,14 @@
 #include "resident_plan.cuh"
 #include "basalt/gpu/runtime.hpp"
 #if defined(BASALT_BACKEND_HIP)
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "../../../kernels/cuda/krater_prefetch.cuh"
 #endif
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include <stdexcept>
 
@@ -1021,15 +1023,27 @@ struct KrFreshLogits {
         return __builtin_nontemporal_load((const __attribute__((address_space(1))) float*) p + i);
     }
 };
-// One block takes four rows for up to four tokens: the rows' weights are read once or twice a window, not once a token.  Each
-// token's sums run in the order of the launch per token above, so the bits are the same.
-template <int REG, int KT, bool NORM, int NT>
+// Keep the two row sums in separate registers. Selecting a row of the
+// accumulator array by lane can generate a scan of all eight tokens.
+// The shuffle order matches router_mmvf_warp_scatter4.
+__device__ __forceinline__ float kr_reduce_pair(float a, float b) {
+#pragma unroll
+    for (int off = 16; off >= 2; off >>= 1) {
+        a += __shfl_xor_sync(0xffffffffu, a, off);
+        b += __shfl_xor_sync(0xffffffffu, b, off);
+    }
+    const bool odd = threadIdx.x & 1;
+    return (odd ? b : a) + __shfl_xor_sync(0xffffffffu, odd ? a : b, 1);
+}
+// The 890M loads two rows per block and reuses their weights for the full
+// window. The four-row kernel partitions longer windows between two blocks.
+template <int REG, int KT, bool NORM, int NT, bool Apu = false>
 __launch_bounds__(256, 2)
 __global__ void krater_router_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w0,
                                      float* __restrict__ y0, int n0, const uint16_t* __restrict__ w1,
                                      float* __restrict__ y1, int32_t* __restrict__ ids,
                                      float* __restrict__ weights, ResidentPlanArgs p) {
-    constexpr int R = 4, N = 2048, S = N / 512;   // S: the pairs of a thread
+    constexpr int R = Apu ? 2 : 4, N = 2048, S = N / 512;   // S: the pairs of a thread
     const unsigned rows = (unsigned) ((n0 + 1 + R - 1) / R);
     if (blockIdx.x >= rows) {   // extra blocks: the next launch's weights
         KraterPrefetch ahead;
@@ -1037,7 +1051,7 @@ __global__ void krater_router_kernel(const float* __restrict__ x, const uint16_t
         if (blockIdx.y == 0) krater_prefetch_body<256>(ahead, (int) (blockIdx.x - rows));
         return;
     }
-    constexpr int G = NT > 4 ? (NT + 1) / 2 : NT;   // the tokens of a block
+    constexpr int G = NT > 4 && !Apu ? (NT + 1) / 2 : NT;   // the tokens of a block
     typedef const __attribute__((address_space(1))) uint32_t* gu32;
     typedef const __attribute__((address_space(1))) float2* gf2;
     const int t = (int) threadIdx.x;
@@ -1074,7 +1088,9 @@ __global__ void krater_router_kernel(const float* __restrict__ x, const uint16_t
     const int lane = t & 31, w = t >> 5;
 #pragma unroll
     for (int k = 0; k < G; ++k) {
-        const float sum = router_mmvf_warp_scatter4(acc[k]);
+        float sum;
+        if constexpr (Apu) sum = kr_reduce_pair(acc[k][0], acc[k][1]);
+        else sum = router_mmvf_warp_scatter4(acc[k]);
         if (lane < R) partials[k][lane][w] = sum;
     }
     __syncthreads();
@@ -1082,7 +1098,9 @@ __global__ void krater_router_kernel(const float* __restrict__ x, const uint16_t
         float pv[R];
 #pragma unroll
         for (int r = 0; r < R; ++r) pv[r] = lane < 8 ? partials[w][r][lane & 7] : 0.0f;
-        const float sum = router_mmvf_warp_scatter4(pv);
+        float sum;
+        if constexpr (Apu) sum = kr_reduce_pair(pv[0], pv[1]);
+        else sum = router_mmvf_warp_scatter4(pv);
         const int g = r0 + lane;
         if (lane < R && g < n_out) {
             if (g < n0) y0[(size_t) (k0 + w) * n0 + g] = sum;
@@ -1232,17 +1250,28 @@ void launch_hip_router_pair_plan_multi(const float* x, const uint16_t* w0, float
     if (n_in == 2048) {
         KraterPrefetch ahead;
         for (int r = 0; r < 2; ++r) ahead.bytes[r] = (uint32_t) plan.next_bytes[r];
-        const dim3 rows((unsigned) ((n0 + 1 + 3) / 4 + krater_prefetch_blocks(ahead)), n_tok > 4 ? 2u : 1u);
-        switch (n_tok) {
-            case 2: krater_router_kernel<REG, KT, NORM, 2><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            case 3: krater_router_kernel<REG, KT, NORM, 3><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            case 4: krater_router_kernel<REG, KT, NORM, 4><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            case 5: krater_router_kernel<REG, KT, NORM, 5><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            case 6: krater_router_kernel<REG, KT, NORM, 6><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            case 7: if constexpr (7 * KT <= 64) krater_router_kernel<REG, KT, NORM, 7><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            case 8: if constexpr (8 * KT <= 64) krater_router_kernel<REG, KT, NORM, 8><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan); return;
-            default: break;
-        }
+        static const bool enabled = [] { const char* e = std::getenv("BASALT_KRATER_ROUTER"); return !e || std::atoi(e) != 0; }();
+        const auto launch = [&]<bool Apu>() {
+            constexpr int R = Apu ? 2 : 4;
+            const dim3 rows((unsigned) ((n0 + R) / R + krater_prefetch_blocks(ahead)), n_tok > 4 && !Apu ? 2u : 1u);
+            const auto go = [&]<int T>() {
+                if constexpr (T * KT <= 64)
+                    krater_router_kernel<REG, KT, NORM, T, Apu><<<rows, block, 0, cs>>>(x, w0, y0, n0, w1, y1, ids, weights, plan);
+            };
+            switch (n_tok) {
+                case 2: go.template operator()<2>(); break;
+                case 3: go.template operator()<3>(); break;
+                case 4: go.template operator()<4>(); break;
+                case 5: go.template operator()<5>(); break;
+                case 6: go.template operator()<6>(); break;
+                case 7: go.template operator()<7>(); break;
+                case 8: go.template operator()<8>(); break;
+                default: throw std::invalid_argument("native router (bf16 pair plan multi): unsupported n_tok");
+            }
+        };
+        if constexpr (REG == 8 && KT == 8)
+            if (enabled && gpu::is_gfx1150()) return launch.template operator()<true>();
+        return launch.template operator()<false>();
     }
     switch (n_tok) {
         case 2: hip_router_bf16_pair_plan_multi_kernel<REG, KT, NORM, 2><<<grid, block, 0, cs>>>(x, w0, y0, n0, w1, y1, n_in, ids, weights, plan); break;

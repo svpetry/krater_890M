@@ -540,8 +540,15 @@ template <int KIND>
 struct Smem3 {
     static constexpr int STAGE = KIND == KV3_FP16 ? F16_TILE_BYTES
                                : KIND == KV3_NVFP4 ? NVFP4_TILE_BYTES : HALF_BYTES;
+    // Four double-buffered FP16 tiles alone would fill the 64 KiB of LDS
+    // on RDNA. Each wave reuses its K tile for V after the score product.
+#if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
+    static constexpr int SLOTS = KIND == KV3_FP16 ? 1 : 2;
+#else
+    static constexpr int SLOTS = 2;
+#endif
     alignas(16) unsigned char q[16 * QROW];
-    alignas(16) unsigned char stage[NWARP][2][STAGE];
+    alignas(16) unsigned char stage[NWARP][SLOTS][STAGE];
     float qmax[NWARP];
     float mw[NWARP][16];
     float lw[NWARP][16];
@@ -551,10 +558,10 @@ struct Smem3 {
 #endif
     // the merge's rows overlay the stages, a slice of the dims at a time. NVFP4's slot is only its raw tile plus
     // the scales, so it takes four passes to fit the rows under it.
-    static constexpr int PASSES = KIND == KV3_FP16 ? 1 : KIND == KV3_NVFP4 ? 4 : 2;
+    static constexpr int PASSES = KIND == KV3_FP16 ? 2 / SLOTS : KIND == KV3_NVFP4 ? 4 : 2;
     static constexpr int OSTRIDE = HD / PASSES + 16;   // merge row stride in floats
 };
-static_assert(NWARP * 12 * Smem3<KV3_FP16>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_FP16>::STAGE, "merge rows overlay the stages");
+static_assert(NWARP * 12 * Smem3<KV3_FP16>::OSTRIDE * 4 <= sizeof(Smem3<KV3_FP16>::stage), "merge rows overlay the stages");
 static_assert(NWARP * 12 * Smem3<KV3_INT8>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_INT8>::STAGE, "merge rows overlay the stages");
 static_assert(NWARP * 12 * Smem3<KV3_NVFP4>::OSTRIDE * 4 <= NWARP * 2 * Smem3<KV3_NVFP4>::STAGE, "merge rows overlay the stages");
 // ROT (the gated NVFP4 kernel, below) parks its normalized output rows in two more slices after the merge rows and
@@ -958,7 +965,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
 
     const int my_tiles = warp < n_tiles ? (n_tiles - warp + NWARP - 1) / NWARP : 0;
-    constexpr int VOFF = Smem3<KIND>::STAGE;   // the warp's V tile, after its K tile
+    constexpr bool reuse = Smem3<KIND>::SLOTS == 1;
+    constexpr int VOFF = reuse ? 0 : Smem3<KIND>::STAGE;
     // r is the tile's pool row (int8 and NVFP4, row_of an iteration ahead); cell is its cell id (fp16, whose
     // issue_f16 looks the row up here from the cell)
     auto issue_k = [&](long long r, int cell) {
@@ -983,13 +991,14 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         return (page * n_kv_heads + kvh) * page_size + (cell % page_size);
     };
     const int c0 = my_tiles > 0 ? cell_of(warp) : -1;
+    [[maybe_unused]] int current = c0;
     [[maybe_unused]] int cell_a = -1;   // fp16's own pipeline: tile j + 1's cell while tile j runs
     long long r0 = -1, r_a = -1;
     int cell_p = -1;
     if constexpr (KIND == KV3_FP16) {   // fp16's prologue: tile 1's cell is fetched
         if (my_tiles > 0) issue_k(r0, c0);   // AFTER the first tile's two commit groups (fetching it before them
         cp_async_commit();                   // slows fp16; int8 and NVFP4 want it earlier)
-        if (my_tiles > 0) issue_v(r0, c0);
+        if (!reuse && my_tiles > 0) issue_v(r0, c0);
         cp_async_commit();
         cell_a = my_tiles > 1 ? cell_of(warp + NWARP) : -1;
     } else {   // int8 and NVFP4: r_a (tile j + 1's row) and cell_p (tile j + 2's cell)
@@ -1107,7 +1116,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         }
         // K is consumed: the next tile's K streams in while the softmax and p.v run
         __syncwarp();
-        if (j + 1 < my_tiles) issue_k(r_a, cell_a);
+        if constexpr (reuse) issue_v(r0, current);
+        else if (j + 1 < my_tiles) issue_k(r_a, cell_a);
         cp_async_commit();
 
         // online softmax over the tile (log2 domain); cells past the list are masked
@@ -1295,7 +1305,10 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         }
         }
         __syncwarp();   // V is consumed: the next tile's V streams in while its q.k runs
-        if (j + 1 < my_tiles) issue_v(r_a, cell_a);
+        if constexpr (reuse) {
+            current = cell_a;
+            if (j + 1 < my_tiles) issue_k(r_a, current);
+        } else if (j + 1 < my_tiles) issue_v(r_a, cell_a);
         cp_async_commit();
         if constexpr (KIND == KV3_FP16) {   // fp16's own cell pipeline
             cell_a = j + 2 < my_tiles ? cell_of(warp + (j + 2) * NWARP) : -1;

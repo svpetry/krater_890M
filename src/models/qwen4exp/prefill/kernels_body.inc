@@ -499,6 +499,48 @@ __device__ __forceinline__ void um_e4m3x16_to_f16x16(uint4 v, uint16_t* dst) {
 }
 #endif
 // F8: E4M3 codes on both sides (gr_silu_q_kernel<true>'s rows, the pack's hc_fp8 rows with their BF16 row scales ws)
+#if defined(BASALT_BACKEND_HIP)
+// A3B: keep all four streams for one output column in the same lane. The
+// tile produces 16 interleaved token rows per lane, with no global gate buffer.
+__global__ void __launch_bounds__(256, 2) gr_up_mix_fp8_890_kernel(
+    const uint8_t* lq, const float* ls, const uint8_t* wq, const uint16_t* ws, const uint16_t* R,
+    const float* rs, const float* w, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int T) {
+#if defined(BASALT_HIP_GFX11)
+    if constexpr (N == 2048 && LR == 256) {
+        krater::Fp8Acc acc[2][HC] = {};
+        krater::fp8_tile<LR, N, 128, 128, 2>(lq, wq, T, acc);
+        const int tid = threadIdx.x;
+        const int d = (int) blockIdx.x * 32 + (tid / 128) * 16 + tid % 16;
+        const int t0 = (int) blockIdx.y * 128 + (tid / 32 % 4) * 32 + (tid / 16 % 2);
+        float wv[HC], sw[HC];
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            wv[c] = w[c * N + d];
+            sw[c] = bfv(ws[c * N + d]);
+        }
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int t = t0 + 2 * i;
+            if (t >= T) continue;
+            const float sa_t = ls[t];
+            const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
+            const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
+            float s = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const float g = acc[i / 8][c][i % 8] * sa_t * sw[c];
+                const float r = rv(R[t * D + c * N + d]);
+                s = fmaf(r * rsc[c] * wv[c], sigm(g), s);
+            }
+            s /= (float) HC;
+            if (mixed) mixed[t * N + d] = s;
+            if (mixed16) mixed16[t * N + d] = bf(s);
+            if (mixed_h) mixed_h[t * N + d] = hf(s);
+        }
+    }
+#endif
+}
+#endif
 template <bool F8>
 __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __restrict__ lq, const float* __restrict__ ls,
                                                             const int8_t* __restrict__ wq, const void* __restrict__ ws_,
@@ -694,12 +736,18 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
         return;
     } else {
         // RDNA3 (gfx11): 512B LDS E4M3 -> FP16 LUT + prefetched loads + native FP16 WMMA v1
+        using v8f32  = float __attribute__((ext_vector_type(8)));
+        v8f32 acc[2][HC] = {};
+        const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+        const int wm = warp & 3, wn = warp >> 2;
+        const int64_t t0 = (int64_t) blockIdx.y * UM_BM;
+        const int d0 = (int) blockIdx.x * UM_BD;
+        const int l_row = lane & 15;
         extern __shared__ __align__(16) uint8_t um_smem_b[];
         __shared__ uint16_t s_e4m3_f16[256];
         constexpr int SA_STRIDE = 40; // 32 _Float16 + 8 pad = 80B (16B aligned, avoids bank conflicts)
         _Float16* sa = reinterpret_cast<_Float16*>(um_smem_b);
         _Float16* sb = sa + UM_BM * SA_STRIDE;
-        const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
         {
             const uint32_t b = (uint32_t) tid;
             const uint32_t s = (b & 0x80u) << 8;
@@ -726,17 +774,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
             reinterpret_cast<uint4*>(dst)[0] = make_uint4(out[0], out[1], out[2], out[3]);
             reinterpret_cast<uint4*>(dst)[1] = make_uint4(out[4], out[5], out[6], out[7]);
         };
-        const int wm = warp & 3, wn = warp >> 2;
-        const int64_t t0 = (int64_t) blockIdx.y * UM_BM;
-        const int d0 = (int) blockIdx.x * UM_BD;
         using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
-        using v8f32  = float __attribute__((ext_vector_type(8)));
-        v8f32 acc[2][HC];
-#pragma unroll
-        for (int mt = 0; mt < 2; ++mt)
-#pragma unroll
-            for (int c = 0; c < HC; ++c) acc[mt][c] = {0, 0, 0, 0, 0, 0, 0, 0};
-        const int l_row = lane & 15;
         const int load_row = tid >> 1, load_ch = tid & 1;
         const int64_t wr = (int64_t) (load_row / UM_BD) * N + d0 + (load_row % UM_BD);
         const bool a_ok = t0 + load_row < T;
@@ -963,7 +1001,7 @@ constexpr int HR_V = N / 8, HR_P = (HR_V + 255) / 256;
 static_assert(N % 8 == 0 && HC * 8 == 32, "hc_read groups");
 // COMB: bo is not stored but summed here, once per token into shared memory, from the routed experts' BF16 rows and
 // the shared expert's gated output, element for element as moe_combine16_kernel sums them (the same bits).
-template <bool WRITE, bool COMB, bool F8>
+template <bool WRITE, bool COMB, bool F8, bool Apu = false>
 __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict__ R, const uint16_t* __restrict__ bo,
                                                            float* inj, const float* __restrict__ w,
                                                            const uint16_t* __restrict__ wi, float eps,
@@ -986,18 +1024,19 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
     if (COMB) {
         // two values a thread (one 4-byte read of each pick's row), every pick's read in flight at once; the sum over
         // the picks in order, per element, as moe_combine16_kernel
-        constexpr int KMAX = 16;
+        constexpr int KMAX = Apu ? 8 : 16;
+        const int picks = Apu ? 8 : cb.k;
         const float gsh = sigm(cb.sg[t]);
         for (int d2 = threadIdx.x; d2 < N / 2; d2 += 256 * HC) {
             uint32_t raw[KMAX];
 #pragma unroll
             for (int k = 0; k < KMAX; ++k)
-                if (k < cb.k) raw[k] = reinterpret_cast<const uint32_t*>(cb.Dm + (int64_t) cb.slot[t * cb.k + k] * N)[d2];
+                if (k < picks) raw[k] = reinterpret_cast<const uint32_t*>(cb.Dm + (int64_t) cb.slot[t * picks + k] * N)[d2];
             float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
             for (int k = 0; k < KMAX; ++k)
-                if (k < cb.k) {
-                    const float wk = cb.w[t * cb.k + k];
+                if (k < picks) {
+                    const float wk = cb.w[t * picks + k];
                     s0 = fmaf(wk, __uint_as_float(raw[k] << 16), s0);
                     s1 = fmaf(wk, __uint_as_float(raw[k] & 0xffff0000u), s1);
                 }
@@ -1072,7 +1111,7 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
 #pragma unroll
             for (int e = 0; e < 8; ++e) dot[j] = fmaf(v[p][e], bfv((uint16_t) (uw[e >> 1] >> ((e & 1) * 16))), dot[j]);
         }
-        if (xn16) {
+        if (!Apu && xn16) {
             uint32_t o[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
             for (int e = 0; e < 8; ++e) o[e >> 1] |= (uint32_t) bf(v[p][e]) << ((e & 1) * 16);
@@ -1102,6 +1141,18 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
             uint32_t o[2];
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
+#if defined(BASALT_BACKEND_HIP)
+                if constexpr (Apu) {
+                    uint32_t u = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t code = krater::hc_code(v[p][h * 4 + j] * inv);
+                        u |= code << (8 * j);
+                    }
+                    o[h] = u;
+                    continue;
+                }
+#endif
                 const __nv_fp8x2_storage_t lo2 = __nv_cvt_float2_to_fp8x2(
                     make_float2(v[p][h * 4] * inv, v[p][h * 4 + 1] * inv), __NV_SATFINITE, __NV_E4M3);
                 const __nv_fp8x2_storage_t hi2 = __nv_cvt_float2_to_fp8x2(
@@ -1660,6 +1711,16 @@ void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, con
     gr_silu_q_kernel<F8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(lo, lq, ls, T);
     check("gr_silu_q");
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
+#if defined(BASALT_BACKEND_HIP)
+    if constexpr (F8 && N == 2048 && LR == 256) {
+        if (T <= INT32_MAX / D && krater::fp8_enabled()) {
+            gr_up_mix_fp8_890_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+                (const uint8_t*) lq, ls, (const uint8_t*) wq, (const uint16_t*) ws, R, rs, w_norm, mixed, mixed16, mixed_h, (int) T);
+            check("krater_gr_up_mix_q");
+            return;
+        }
+    }
+#endif
     const size_t um_q_smem = []() -> size_t {
 #if defined(BASALT_BACKEND_HIP) || defined(__HIPCC__)
         int dev = 0; cudaGetDevice(&dev); cudaDeviceProp p{}; cudaGetDeviceProperties(&p, dev);
@@ -1685,6 +1746,21 @@ void hc_read_t(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm,
                uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
     if (T <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
+#if defined(BASALT_BACKEND_HIP)
+    if constexpr (F8 && N == 2048) {
+        static const bool enabled = [] { const char* e = std::getenv("BASALT_KRATER_HRN"); return !e || std::atoi(e) != 0; }();
+        if (enabled && !xn16 && (!cb || cb->k == 8) && basalt::gpu::is_gfx1150()) {
+            if (cb != nullptr)
+                hc_read_kernel<true, true, true, true><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, nullptr, xq, xs, *cb);
+            else if (bo != nullptr)
+                hc_read_kernel<true, false, true, true><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, nullptr, xq, xs, HcCombine{});
+            else
+                hc_read_kernel<false, false, true, true><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, nullptr, xq, xs, HcCombine{});
+            check("krater_hc_read");
+            return;
+        }
+    }
+#endif
     if (cb != nullptr)
         hc_read_kernel<true, true, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
     else if (bo != nullptr)

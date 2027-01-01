@@ -19,10 +19,24 @@ Krater 890M is optimized for the integrated Radeon 890M on Windows. The default 
 Use `http://127.0.0.1:1400/v1` with model `qwen4-128k`. The model loads on the first request. For a benchmark with this server:
 
 ```powershell
-.venv\Scripts\python.exe krater\bench.py qwen4-128k --url http://127.0.0.1:1400
+.venv\Scripts\python.exe krater\bench.py qwen4-128k --url http://127.0.0.1:1400 --tokens 192 --read 25000
 ```
 
-On a Ryzen AI 9 HX 370 with 64 GB RAM, the 890M averaged **47.7 generated tokens/s** in Krater versus **18.6 tokens/s** in llama.cpp ROCm b13791, across the same six prompts capped at 192 generated tokens each. The 25,536-token retrieval prompt took **29.9 s** to first token in Krater and **72.3 s** in llama.cpp; both found the hidden number. Krater used NVFP4 with its merged DFlash 2 drafter at 128K context; llama.cpp used the Unsloth UD-Q4_K_M GGUF at 64K context.
+See the [890M benchmark results](../README.md#radeon-890m) for the six generation tasks and the long retrieval prompt. The command above randomizes the prompts on each run. After warm-up, compare the average generation rate and the time to first token, and check that the server found the hidden number. Shared memory bandwidth and other GPU activity affect both rates.
+
+The engine selects the optimized kernels automatically. For troubleshooting, set one of these environment variables to `0` before starting the server, then restart it after removing the override:
+
+| Variable | Path to disable |
+| --- | --- |
+| `BASALT_KRATER_FP4`, `BASALT_KRATER_QEX` | Batched NVFP4 experts and grouped short-prompt experts, respectively |
+| `BASALT_KRATER_AQ`, `BASALT_KRATER_I8` | FP16 input packing and int8 prompt projections |
+| `BASALT_KRATER_FP8`, `BASALT_KRATER_HRN`, `BASALT_KRATER_HC32` | Hyper-connection prompt projections, normalization and decode projection |
+| `BASALT_KRATER_GDN`, `BASALT_KRATER_GDNR` | Prompt and decode Gated DeltaNet recurrence |
+| `BASALT_KRATER_QU`, `BASALT_KRATER_QV` | Pipelined Q8 prompt attention, or both the pipeline and vectorized V path |
+| `BASALT_KRATER_QDEC`, `BASALT_KRATER_QSC`, `BASALT_KRATER_QTK` | Q8 decode attention, index scoring and top-k selection |
+| `BASALT_KRATER_ROUTER` | Two-row expert router |
+
+The 890M defaults to `BASALT_KRATER_PREFETCH=0,1` to leave more of its 2 MiB L2 cache available for projections. At a full eight-token draft window it uses two partitions for the mix kernel. Set `BASALT_KRATER_PREFETCH=3,1` or `BASALT_KRATER_MIXP=8` to compare with the previous settings.
 
 ## RX 7900 XTX
 

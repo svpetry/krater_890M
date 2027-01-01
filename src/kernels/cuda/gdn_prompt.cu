@@ -12,6 +12,8 @@
 #include "basalt/gpu/runtime.hpp"
 #if defined(__HIPCC__)
 #include "basalt/gpu/hip_mma.cuh"
+#include "basalt/gpu/gfx11_wmma.hpp"
+#include <type_traits>
 #elif !defined(BASALT_BACKEND_HIP)
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -559,6 +561,7 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
 }
 
 #if defined(__HIPCC__)
+#include "krater_gdn.cuh"
 template <class In, int HV, int DV>
 __device__ __forceinline__ void consume_gfx12(ChunkShared<In, DV>& sm, float (*tmp)[17], float* __restrict__ state, const float* __restrict__ hist,
                                               const float* __restrict__ conv_w, __nv_bfloat16* __restrict__ y, int head, int vstart,
@@ -1312,6 +1315,13 @@ template <class In, int HV, int DV> void launch_chunk(float* state, const float*
                                                       cudaStream_t s) {
 #if defined(__HIPCC__)
     if constexpr (DV >= 16) {
+        if constexpr (HV == 32 && std::is_same_v<In, __nv_bfloat16>) {
+            static const bool on = [] { const char* e = std::getenv("BASALT_KRATER_GDN"); return !e || std::atoi(e) != 0; }();
+            if (on && basalt::gpu::is_gfx1150()) {
+                kr_gdn_kernel<<<HV, 256, 0, s>>>(state, hist, qkv, conv_w, qk, ctl, y, T);
+                return;
+            }
+        }
         static std::atomic<int> is_g12[64];
         int g12 = is_g12[dev].load(std::memory_order_relaxed);
         if (g12 == 0) {

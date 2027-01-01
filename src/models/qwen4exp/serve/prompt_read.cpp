@@ -62,8 +62,11 @@ bool PromptRead::lend_small(PfPart& p, int64_t want, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
     rt_.ba_join();
     if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
+    // On a UMA adapter both placements use the same DRAM. The PCIe timing test can reject
+    // a perfectly good allocation on the 890M, and would clear 24 MiB on every short read.
+    const bool probe = !basalt::core::current_device_unified_memory();
     double probe_ms = 0;
-    if (p.own != nullptr && p.own_small && !block_in_vram(p.own, p.own_bytes, &probe_ms)) {
+    if (probe && p.own != nullptr && p.own_small && !block_in_vram(p.own, p.own_bytes, &probe_ms)) {
         basalt::log::warn("basalt batch", "the short reads' own memory left the card (%.2f ms for 8 MiB): lending cache slots", probe_ms);
         free_own(p);
         p.own_retry = 32;
@@ -90,12 +93,12 @@ bool PromptRead::lend_small(PfPart& p, int64_t want, std::string& e) {
             }
             size_t free_b = 0, total_b = 0;
             if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || (uint64_t) free_b < take + (512ull << 20) ||
-                cudaMalloc(&ptr, (size_t) take + kProbe) != cudaSuccess) {
+                cudaMalloc(&ptr, (size_t) take + (probe ? kProbe : 0)) != cudaSuccess) {
                 (void) cudaGetLastError();
                 ptr = nullptr;
                 continue;
             }
-            if (!block_in_vram(ptr, take, &probe_ms)) {
+            if (probe && !block_in_vram(ptr, take, &probe_ms)) {
                 basalt::log::info("basalt batch", "%.0f MiB for the short reads landed outside the card (%.2f ms for 8 MiB)",
                                   (double) take / 1048576.0, probe_ms);
                 (void) cudaFree(ptr);
@@ -491,6 +494,12 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
         if (p.first < 0) continue;
         if (lend_small(p, want, e)) continue;
         if (!e.empty()) return false;
+        // A larger read may need the general layout. Reclaim the small UMA allocation first
+        // so the normal memory-budget check can keep every expert resident, too.
+        if (p.own_small) {
+            const basalt::core::OnDevice on(p.dev);
+            if (basalt::core::current_device_unified_memory()) free_own(p);
+        }
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - rt_.part_slots(p, want)));
         // A read lends nothing when the card has room for its buffers of its own: its layout then sits outside the
         // cache, so no expert leaves its slot, nothing is refilled after the prompt and every window computes it

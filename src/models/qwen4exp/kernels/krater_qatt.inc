@@ -14,7 +14,13 @@ __device__ __forceinline__ float krq_heads(const float* s, int lane) {
     return krq_swap(krq_swap(a, c, 8, lane), krq_swap(b, d, 8, lane), 4, lane);
 }
 
-template <int KV_MODE>
+template<bool Apu>
+__device__ __forceinline__ void q_barrier() {
+    if constexpr (Apu) gpu::lds_barrier();
+    else __syncthreads();
+}
+
+template <int KV_MODE, bool Apu = false>
 __global__ void __launch_bounds__(THREADS) krq_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                             const int32_t* __restrict__ ids, const int32_t* __restrict__ step,
                                                             int n_kv_heads, int page_size, float scale,
@@ -23,16 +29,21 @@ __global__ void __launch_bounds__(THREADS) krq_chunk_kernel(const float* __restr
                                                             long long scratch_stride) {
     static_assert(G == 8 && (KV_MODE == 1 || KV_MODE == 4));
     constexpr int FB = (HD / QK4_0) * (int) sizeof(block_q4_0);   // a head's nvfp4 row
-    q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
-    ids += (size_t) blockIdx.z * (size_t) cap;
-    step += (size_t) blockIdx.z * kStepCount;
-    part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
-    part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
-    part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
-    __shared__ float sp[G][CHUNK];
+    static_assert(!Apu || (KV_MODE == 1 && KV_Q8_GROUP == 64));
+    // On the 890M adjacent queries often want the same pages. Schedule
+    // them together and fetch each cell's four value scales with its key.
+    const unsigned qi = Apu ? blockIdx.x : blockIdx.z;
+    q += (size_t) qi * (size_t) (n_kv_heads * G) * HD;
+    ids += (size_t) qi * (size_t) cap;
+    step += (size_t) qi * kStepCount;
+    part_acc += (size_t) qi * (size_t) scratch_stride;
+    part_m += (size_t) qi * (size_t) scratch_stride;
+    part_l += (size_t) qi * (size_t) scratch_stride;
+    __shared__ __align__(16) float sp[G][CHUNK];
+    __shared__ __align__(16) float vs[HD / KV_Q8_GROUP][Apu ? CHUNK : 1];
     __shared__ int srow[CHUNK];
     const int n_ids = step[kStepWidth];
-    const int chunk = blockIdx.x, kvh = blockIdx.y;
+    const int chunk = Apu ? blockIdx.z : blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK, n_here = min(CHUNK, n_ids - c0), slot = kvh * n_chunks + chunk;
     if (n_here <= 0) {
@@ -51,17 +62,19 @@ __global__ void __launch_bounds__(THREADS) krq_chunk_kernel(const float* __restr
     if (t < CHUNK) {
         int r = -1;
         if (t < n_here) {
-            const int cell = ids[c0 + t], page = p.page_table[cell / page_size];
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            const int ps = Apu ? 4 : page_size;
+            const int cell = ids[c0 + t], page = p.page_table[cell / ps];
+            if (page >= 0) r = (page * n_kv_heads + kvh) * ps + (cell % ps);
         }
         srow[t] = r;
     }
-    __syncthreads();
+    q_barrier<Apu>();
     // scores: wave w takes cells w, w + 8, ..: all asked for first (a masked cell reads row 0 and is dropped below)
     {
         int row[8];
         uint2 raw[8];
         uint32_t sb[8];
+        uint16_t sv[8];
 #pragma unroll
         for (int k = 0; k < 8; ++k) row[k] = srow[warp + 8 * k];
 #pragma unroll
@@ -70,6 +83,7 @@ __global__ void __launch_bounds__(THREADS) krq_chunk_kernel(const float* __restr
             if constexpr (KV_MODE == 1) {
                 raw[k] = *reinterpret_cast<const uint2*>(p.k_q + (r * (uint32_t) HD + (uint32_t) lane * 8u));
                 sb[k] = p.k_scale[r * (uint32_t) (HD / KV_Q8_GROUP) + (uint32_t) (lane / (KV_Q8_GROUP / 8))];
+                if constexpr (Apu) sv[k] = p.v_scale[r * (uint32_t) (HD / KV_Q8_GROUP) + (uint32_t) (lane & 3)];
             } else {
                 const uint8_t* b = p.k_q4 + (r * (uint32_t) FB + (uint32_t) (lane >> 2) * (uint32_t) sizeof(block_q4_0));
                 sb[k] = *reinterpret_cast<const uint16_t*>(b);
@@ -99,6 +113,10 @@ __global__ void __launch_bounds__(THREADS) krq_chunk_kernel(const float* __restr
                 s[h] = k8[0] * qv[h][0] + k8[1] * qv[h][1] + k8[2] * qv[h][2] + k8[3] * qv[h][3] + k8[4] * qv[h][4] +
                        k8[5] * qv[h][5] + k8[6] * qv[h][6] + k8[7] * qv[h][7];
             at[k] = krq_heads(s, lane);
+            if constexpr (Apu) {
+                const float v = __half2float(__ushort_as_half(sv[k]));
+                if (lane < 4) vs[lane][warp + 8 * k] = isfinite(v) ? v : 0.0f;
+            }
         }
         const int h = lane >> 2, i = lane & 3;
 #pragma unroll
@@ -108,7 +126,7 @@ __global__ void __launch_bounds__(THREADS) krq_chunk_kernel(const float* __restr
             sp[h][c] = (c < n_here && srow[c] >= 0) ? v * scale : -FLT_MAX;
         }
     }
-    __syncthreads();
+    q_barrier<Apu>();
     {
         const int h = warp;
         const float a = sp[h][lane], b = sp[h][lane + 32];
@@ -120,9 +138,9 @@ __global__ void __launch_bounds__(THREADS) krq_chunk_kernel(const float* __restr
         const float l = warp_sum(ea + eb);
         if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
     }
-    __syncthreads();
-    // values: thread t owns dimension t, 16 cells in flight
-    constexpr int B = 16;
+    q_barrier<Apu>();
+    // Values: thread t owns dimension t. All unused srow entries are -1.
+    constexpr int B = Apu ? 8 : 16;
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
@@ -133,10 +151,10 @@ __global__ void __launch_bounds__(THREADS) krq_chunk_kernel(const float* __restr
         for (int k = 0; k < B; ++k) row[k] = srow[c + k];
 #pragma unroll
         for (int k = 0; k < B; ++k) {
-            const uint32_t r = (uint32_t) (c + k < n_here ? max(row[k], 0) : 0);
+            const uint32_t r = (uint32_t) max(row[k], 0);
             if constexpr (KV_MODE == 1) {
                 code[k] = p.v_q[r * (uint32_t) HD + (uint32_t) t];
-                sb[k] = p.v_scale[r * (uint32_t) (HD / KV_Q8_GROUP) + (uint32_t) (t / KV_Q8_GROUP)];
+                if constexpr (!Apu) sb[k] = p.v_scale[r * (uint32_t) (HD / KV_Q8_GROUP) + (uint32_t) (t / KV_Q8_GROUP)];
             } else {
                 const uint8_t* b = p.v_q4 + (r * (uint32_t) FB + (uint32_t) warp * (uint32_t) sizeof(block_q4_0));
                 sb[k] = b[lane >> 4];
@@ -145,9 +163,13 @@ __global__ void __launch_bounds__(THREADS) krq_chunk_kernel(const float* __restr
         }
 #pragma unroll
         for (int k = 0; k < B; ++k) {
-            const bool ok = c + k < n_here && row[k] >= 0;
+            const bool ok = row[k] >= 0;
             float v;
-            if constexpr (KV_MODE == 1) {
+            if constexpr (Apu) {
+                // Mask once per cell. sp is +0 for a masked cell, so adding
+                // its -0 product preserves even a signed zero accumulator.
+                v = ok ? (float) code[k] * vs[t / KV_Q8_GROUP][c + k] : -0.0f;
+            } else if constexpr (KV_MODE == 1) {
                 const float sc0 = __half2float(__ushort_as_half((unsigned short) sb[k]));
                 v = (float) code[k] * (isfinite(sc0) ? sc0 : 0.0f);
             } else {
@@ -156,7 +178,7 @@ __global__ void __launch_bounds__(THREADS) krq_chunk_kernel(const float* __restr
 #pragma unroll
             for (int h = 0; h < G; ++h) {
                 const float w = sp[h][c + k], n = fmaf(w, v, acc[h]);
-                acc[h] = ok ? n : acc[h];
+                acc[h] = Apu || ok ? n : acc[h];
             }
         }
     }
@@ -164,12 +186,16 @@ __global__ void __launch_bounds__(THREADS) krq_chunk_kernel(const float* __restr
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
-// attn_merge_kernel with eight chunks in flight
+// The graph is recorded at capacity. On the 890M only merge this query's
+// active chunks. One wave computes the weights for all 256 dimensions.
+constexpr int krq_max_chunks = 33;
+template<bool Apu>
 __global__ void __launch_bounds__(HD) krq_merge_kernel(const float* __restrict__ part_acc, const float* __restrict__ part_m,
                                                        const float* __restrict__ part_l, int n_chunks, float* __restrict__ attn,
                                                        long long scratch_stride, const float* __restrict__ q_full,
-                                                       float* __restrict__ attn_gated, void* __restrict__ xq) {
-    constexpr int B = 8;
+                                                       float* __restrict__ attn_gated, void* __restrict__ xq,
+                                                       const int32_t* __restrict__ steps) {
+    constexpr int B = Apu ? 4 : 8;
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
@@ -177,27 +203,47 @@ __global__ void __launch_bounds__(HD) krq_merge_kernel(const float* __restrict__
     const int h = blockIdx.x, kvh = h / G, hl = h % G, d = threadIdx.x;
     const uint32_t s0 = (uint32_t) (kvh * n_chunks) * G + (uint32_t) hl;
     float M = -FLT_MAX;
-    for (int c = 0; c < n_chunks; c += B) {
-        float m[B];
+    __shared__ float weight[Apu ? krq_max_chunks : 1], denom[Apu ? krq_max_chunks : 1];
+    if constexpr (Apu) {
+        const int n = steps[blockIdx.y * kStepCount + kStepWidth];
+        n_chunks = min(n_chunks, (n + CHUNK - 1) / CHUNK);
+        if (d < 32 && n_chunks > 0) {
+            const uint32_t s = s0 + min(d, n_chunks - 1) * G;
+            const float m = part_m[s], last = part_m[s0 + (n_chunks - 1) * G];
+            M = warp_max(fmaxf(m, last));
+            weight[d] = m != -FLT_MAX ? __expf(m - M) : -1.0f;
+            denom[d] = part_l[s];
+            if (n_chunks == krq_max_chunks && d == 0) {
+                weight[32] = last != -FLT_MAX ? __expf(last - M) : -1.0f;
+                denom[32] = part_l[s0 + 32 * G];
+            }
+        }
+        gpu::lds_barrier();
+    } else {
+        for (int c = 0; c < n_chunks; c += B) {
+            float m[B];
 #pragma unroll
-        for (int k = 0; k < B; ++k) m[k] = part_m[s0 + (uint32_t) min(c + k, n_chunks - 1) * G];
+            for (int k = 0; k < B; ++k) m[k] = part_m[s0 + (uint32_t) min(c + k, n_chunks - 1) * G];
 #pragma unroll
-        for (int k = 0; k < B; ++k) M = fmaxf(M, m[k]);
+            for (int k = 0; k < B; ++k) M = fmaxf(M, m[k]);
+        }
     }
     float L = 0.0f, acc = 0.0f;
     for (int c = 0; c < n_chunks; c += B) {
         float m[B], l[B], a[B];
 #pragma unroll
         for (int k = 0; k < B; ++k) {
-            const uint32_t s = s0 + (uint32_t) min(c + k, n_chunks - 1) * G;
-            m[k] = part_m[s];
-            l[k] = part_l[s];
+            const int ix = min(c + k, n_chunks - 1);
+            const uint32_t s = s0 + (uint32_t) ix * G;
+            m[k] = Apu ? weight[ix] : part_m[s];
+            l[k] = Apu ? denom[ix] : part_l[s];
             a[k] = part_acc[s * (uint32_t) HD + (uint32_t) d];
         }
 #pragma unroll
         for (int k = 0; k < B; ++k) {
-            const bool ok = c + k < n_chunks && m[k] != -FLT_MAX;
-            const float w = __expf(m[k] - M), Ln = fmaf(l[k], w, L), an = fmaf(a[k], w, acc);
+            const bool ok = c + k < n_chunks && m[k] != (Apu ? -1.0f : -FLT_MAX);
+            const float w = Apu ? m[k] : __expf(m[k] - M);
+            const float Ln = fmaf(l[k], w, L), an = fmaf(a[k], w, acc);
             L = ok ? Ln : L;
             acc = ok ? an : acc;
         }

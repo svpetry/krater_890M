@@ -21,6 +21,8 @@
 #include <cmath>
 #include <cstdlib>
 #include "krater_gemm.cuh"
+#include "basalt/gpu/gfx11_wmma.hpp"
+#include "krater_rows.cuh"
 
 namespace basalt::prefill::i8 {
 void krater_gemm_max(int64_t tokens) { krater::gemm_max_tokens() = tokens; }
@@ -1027,6 +1029,8 @@ __global__ __launch_bounds__(256) void i8_gemm_hip_fallback_kernel(
     store_epilogue(dst, ld_dst, epi, t, r, v);
 }
 
+#include "krater_i8.cuh"
+
 int rdna_i8_device_tier() {
     static int cached = -1;
     if (cached >= 0) return cached;
@@ -1057,6 +1061,18 @@ float* plane_scales(void* plane, int64_t rows, int64_t cols) {
 }
 void quantize_into(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, int8_t* codes, float* scales, void* stream) {
     if (rows <= 0) return;
+    if (in == In::F16 && cols == ld && (cols == 2048 || cols == 512 || cols == 4096) &&
+        !(((uintptr_t) x | (uintptr_t) codes) & 15u) && krater::rows_enabled()) {
+        auto go = [&]<int K>() {
+            constexpr int N = 16;
+            kr_i8_input_kernel<K, N><<<(unsigned) rows, K / N, 0, (cudaStream_t) stream>>>(
+                (const uint16_t*) x, codes, scales);
+        };
+        if (cols == 2048) go.template operator()<2048>();
+        else if (cols == 512) go.template operator()<512>();
+        else go.template operator()<4096>();
+        return;
+    }
     if (in == In::F32) i8_quantize_kernel<0><<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(x, rows, cols, ld, codes, scales);
     else if (in == In::F16) i8_quantize_kernel<1><<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(x, rows, cols, ld, codes, scales);
     else i8_quantize_kernel<2><<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(x, rows, cols, ld, codes, scales);
@@ -1080,6 +1096,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         const float* ws = seg[i].scales ? seg[i].scales
             : reinterpret_cast<const float*>(static_cast<const uint8_t*>(seg[i].w) + pad16((size_t) seg[i].rows * (size_t) w_cols));
         if (!seg[i].planes) {
+            if (krater_i8(seg[i], ws, a, as, w_cols, tokens, epi, stream)) continue;
             if (const krater::GemmShape g = krater::gemm_shape(seg[i].rows, w_cols, tokens, false); g.m > 0) {
                 krater::gemm_launch<false>(g, seg[i].w, ws, seg[i].rows, w_cols, a, as, tokens, seg[i].dst, seg[i].ld_dst, (int) epi, stream);
                 continue;

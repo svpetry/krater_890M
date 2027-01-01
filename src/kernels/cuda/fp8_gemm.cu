@@ -8,6 +8,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/silu.cuh"
 #include "../../prefill/krater_gemm.cuh"
+#include "../../prefill/krater_fp8.cuh"
 
 #include <cmath>
 #include <cstdlib>
@@ -815,6 +816,34 @@ __global__ __launch_bounds__(128) void fp8_a8_gemm_wmma_kernel(
 #endif
 }
 
+__global__ void __launch_bounds__(256) krater_hc_split_kernel(Fp8A8Gemm g, float* y) {
+#if defined(BASALT_HIP_GFX11)
+    basalt::prefill::krater::fp8_split(g.x, g.w, g.tokens, g.x_scales, g.w_scales, y);
+#endif
+}
+
+template<int M, int N, int D>
+__global__ void __launch_bounds__(2 * M) krater_hc_down_kernel(Fp8A8Gemm g, float* y) {
+#if defined(BASALT_HIP_GFX11)
+    using namespace basalt::prefill::krater;
+    Fp8Acc acc[2][N / 32] = {};
+    fp8_tile<8192, 32, M, N, D>(g.x, g.w, g.tokens, acc);
+    const int tid = threadIdx.x;
+    const int t0 = (int) blockIdx.y * M + (tid / 32 % (M / 32)) * 32 + (tid / 16 % 2);
+    const int r0 = (int) blockIdx.x * N + tid / M * 16 + tid % 16;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        const int t = t0 + i * 2;
+        if (t >= g.tokens) continue;
+#pragma unroll
+        for (int j = 0; j < N / 32; ++j) {
+            const int r = r0 + j * 32;
+            y[t * 256 + r] = acc[i / 8][j][i % 8] * g.x_scales[t] * f32_from_bf16(g.w_scales[r]);
+        }
+    }
+#endif
+}
+
 void check_hip(const Fp8A8Gemm& g) {
     if (g.x == nullptr || g.x_scales == nullptr || g.w == nullptr || g.w_scales == nullptr || g.tokens <= 0 ||
         g.k % 32 != 0 || g.rows <= 0) {
@@ -861,12 +890,24 @@ void fp8_a8_gemm_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream) {
 
 void fp8_a8_gemm_f32(const Fp8A8Gemm& g, float* y, void* stream) {
     check_hip(g);
+    const bool hc = g.k == 8192 && g.rows == 256 && basalt::prefill::krater::fp8_enabled();
     if (const auto s = basalt::prefill::krater::gemm_shape(g.rows, g.k, g.tokens, true); s.m > 0) {
-        basalt::prefill::krater::gemm_launch<true>(s, g.w, g.w_scales, g.rows, g.k, g.x, g.x_scales, g.tokens, y, g.rows, 0, stream);
+        if (hc && s.sp == 8)
+            krater_hc_split_kernel<<<dim3(8, (g.tokens + 31) / 32), 256, 0, (cudaStream_t) stream>>>(g, y);
+        else
+            basalt::prefill::krater::gemm_launch<true>(s, g.w, g.w_scales, g.rows, g.k, g.x, g.x_scales, g.tokens, y, g.rows, 0, stream);
         if (cudaGetLastError() != cudaSuccess) { basalt::log::error("basalt", "krater gemm failed"); std::abort(); }
         return;
     }
-    if (fp8_is_gfx12() && g.tokens >= 64 && g.rows >= 64) {
+    if (hc) {
+        const auto run = [&]<int M, int N, int D>() {
+            krater_hc_down_kernel<M, N, D><<<dim3(256 / N, (g.tokens + M - 1) / M), 2 * M, 0, (cudaStream_t) stream>>>(g, y);
+        };
+        // Smaller tiles provide enough blocks to occupy all eight WGPs.
+        if (g.tokens <= 448) run.template operator()<32, 64, 2>();
+        else if (g.tokens <= 704) run.template operator()<64, 64, 4>();
+        else run.template operator()<128, 128, 4>();
+    } else if (fp8_is_gfx12() && g.tokens >= 64 && g.rows >= 64) {
         const dim3 grid((g.rows + 127) / 128, (g.tokens + 127) / 128);
         fp8_a8_gemm_wmma_gfx12_kernel<1><<<grid, 256, 0, (cudaStream_t) stream>>>(
             g.x, g.x_scales, g.w, g.w_scales, g.rows, g.k, g.tokens, y, nullptr, nullptr);

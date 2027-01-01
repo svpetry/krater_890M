@@ -316,7 +316,13 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 #if defined(BASALT_BACKEND_HIP) && Q4_KRATER
     const int kr = krq_on();
     const bool kr_c = (kr & 1) != 0 && (kv_mode == 1 || kv_mode == 4);
-    if (kr_c && kv_mode == 1)
+    static const int apu_mode = [] { const char* v = std::getenv("BASALT_KRATER_QDEC"); return v ? std::atoi(v) : 3; }();
+    const int apu = apu_mode && gpu::is_gfx1150() ? apu_mode : 0;
+    if (kr_c && kv_mode == 1 && (apu & 1) && s.page_size == 4) {
+        const dim3 grid_apu(grid.z, grid.y, grid.x);
+        krq_chunk_kernel<1, true><<<grid_apu, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale,
+                                                           part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else if (kr_c && kv_mode == 1)
         krq_chunk_kernel<1><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc,
                                                       part_m, part_l, n_chunks, (int) cap, stride);
     else if (kr_c)
@@ -343,9 +349,12 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         ATTN_CHUNK(0)<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
 #if defined(BASALT_BACKEND_HIP) && Q4_KRATER
-    if ((kr & 2) != 0)
-        krq_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn, stride,
-                                                                                    q_full, attn_gated, xq);
+    if ((kr & 2) != 0 && (apu & 2) && n_chunks <= krq_max_chunks)
+        krq_merge_kernel<true><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn,
+                                                                                         stride, q_full, attn_gated, xq, steps);
+    else if ((kr & 2) != 0)
+        krq_merge_kernel<false><<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn,
+                                                                                          stride, q_full, attn_gated, xq, steps);
     else
 #endif
     attn_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,

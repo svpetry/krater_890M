@@ -3,6 +3,7 @@
 
 #if defined(BASALT_BACKEND_HIP)
 #include "basalt/gpu/runtime.hpp"
+#include "basalt/gpu/gfx11_wmma.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "../../../kernels/cuda/krater_prefetch.cuh"
 #include <cmath>
@@ -305,13 +306,14 @@ struct KraterGdnSm {
     float g[MAXT];
     float b[MAXT];
     float part[2][MAXT][4];
-    float red_kv[MAXT][4][kStateDim];   // one slot a token: a token overwrites nothing the one before still reads
-    float red_o[MAXT][4][kStateDim];
+    // At token t, the barrier for its K product also retires the previous
+    // token's K product. Its storage is now free for the current output.
+    float red[MAXT + 1][4][kStateDim];
     float wsum[MAXT][4];
     int is_last;
 };
 
-template <int MAXT, int NJ>
+template <int MAXT, int NJ, bool Apu = false>
 __global__ __launch_bounds__(512, 1) void krater_gdn_rec_kernel(DecRecArgs a, int T, KraterPrefetch ahead) {
     if ((int) blockIdx.x >= a.h_v) { krater_prefetch_body<512>(ahead, (int) blockIdx.x - a.h_v); return; }
     __shared__ KraterGdnSm<MAXT> sm;
@@ -322,35 +324,46 @@ __global__ __launch_bounds__(512, 1) void krater_gdn_rec_kernel(DecRecArgs a, in
     const int rg = (tid >> 5) & 3;    // 0..3 (4 x 32 state rows = 128)
     const int lane = tid & 31;        // 0..31
     const int col = (rank << 5) + lane;
-    const int qh = head % a.h_k;
-    const int vr = a.h_v / a.h_k;
-    const int qk = kStateDim * a.h_k;
-    const int C = a.C;
-    const int value_dim = kStateDim * a.h_v;
-    const bool own_qk = head < a.h_k;
+    const int HK = Apu ? 16 : a.h_k, HV = Apu ? 32 : a.h_v;
+    const int qh = head % HK;
+    const int vr = HV / HK;
+    const int qk = kStateDim * HK;
+    const int C = Apu ? 8192 : a.C;
+    const int value_dim = kStateDim * HV;
+    const bool own_qk = head < HK;
     const bool in_place = MAXT == 1 && a.single_in_place;   // known here, so a wide kernel keeps no row addresses
 
     float* const state_rw = const_cast<float*>(a.state);
-    float* const hist = state_rw + (size_t) kStateDim * a.h_v * kStateDim;
+    float* const hist = state_rw + (size_t) kStateDim * HV * kStateDim;
 
     // 1. Coalesced load of the 32 state rows owned by this thread.
-    const size_t row_stride = (size_t) a.h_v * kStateDim;
-    float* const base = state_rw + ((size_t) (rg * 32) * a.h_v + head) * kStateDim + col;
+    const size_t row_stride = (size_t) HV * kStateDim;
+    float* const base = state_rw + ((size_t) (rg * 32) * HV + head) * kStateDim + col;
     float s[32];
 #pragma unroll
-    for (int r = 0; r < 32; ++r) s[r] = base[r * row_stride];
+    for (int r = 0; r < 32; ++r) {
+        // The entire state is 2 MiB. Only the registers need it again
+        // before this layer ends; keep L2 available for the projections.
+        using G = __attribute__((address_space(1))) float*;
+        G src = (G) (uintptr_t) (base + r * row_stride);
+        s[r] = Apu ? __builtin_nontemporal_load(src) : *src;
+    }
 
     // 2. Alpha / beta projections (1 warp per token, exact ab_pair<NJ> order).
-    const int warp_id = tid >> 5;
-    if (warp_id < T) {
+    // On the 890M the upper eight waves do this while the lower eight convolve.
+    const int warp_id = (tid >> 5) - (Apu ? 8 : 0);
+    if ((unsigned) warp_id < (unsigned) T) {
         const int t = warp_id;
-        const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
-        const uint4* wa = reinterpret_cast<const uint4*>(a.w_alpha + (size_t) head * a.n_embd);
-        const uint4* wb = reinterpret_cast<const uint4*>(a.w_beta + (size_t) head * a.n_embd);
+        const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * (NJ * 256));
+        const uint4* wa = reinterpret_cast<const uint4*>(a.w_alpha + (size_t) head * (NJ * 256));
+        const uint4* wb = reinterpret_cast<const uint4*>(a.w_beta + (size_t) head * (NJ * 256));
         float u = 0.0f, v = 0.0f;
 #pragma unroll
         for (int q = 0; q < NJ; ++q) {
-            const int j = lane + 32 * q;
+            int j = lane + 32 * q;
+            // Limit the number of loads in flight without inserting a barrier.
+            if constexpr (Apu)
+                if (q >= 4) asm("" : "+v"(j) : "v"(u), "v"(v));
             const float4 xa = xt[2 * j], xb = xt[2 * j + 1];
             const uint4 w = wa[j], z = wb[j];
             u = fmaf(__uint_as_float(w.x << 16), xa.x, u);
@@ -505,9 +518,9 @@ __global__ __launch_bounds__(512, 1) void krater_gdn_rec_kernel(DecRecArgs a, in
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < 32; ++r) kv = fmaf(s[r], krater_lane(kl, r), kv);
-        sm.red_kv[t][rg][col] = kv;
+        sm.red[t + 1][rg][col] = kv;
         __syncthreads();
-        const float kv_all = sm.red_kv[t][0][col] + sm.red_kv[t][1][col] + sm.red_kv[t][2][col] + sm.red_kv[t][3][col];
+        const float kv_all = sm.red[t + 1][0][col] + sm.red[t + 1][1][col] + sm.red[t + 1][2][col] + sm.red[t + 1][3][col];
         const float delta = (sm.v[t][col] - g * kv_all) * be;
         float o = 0.0f;
 #pragma unroll
@@ -515,7 +528,7 @@ __global__ __launch_bounds__(512, 1) void krater_gdn_rec_kernel(DecRecArgs a, in
             s[r] = fmaf(g, s[r], krater_lane(kl, r) * delta);
             o = fmaf(s[r], krater_lane(ql, r), o);
         }
-        sm.red_o[t][rg][col] = o;
+        sm.red[t][rg][col] = o;
     }
     __syncthreads();
     // gated RMS norm + Q8_1 store: row group rg takes tokens rg and rg + 4
@@ -524,7 +537,7 @@ __global__ __launch_bounds__(512, 1) void krater_gdn_rec_kernel(DecRecArgs a, in
     for (int i = 0; i < (MAXT + 3) / 4; ++i) {
         const int t = rg + 4 * i;
         if (t >= T) break;
-        oc[i] = (sm.red_o[t][0][col] + sm.red_o[t][1][col] + sm.red_o[t][2][col] + sm.red_o[t][3][col]) * inv_sqrt_d;
+        oc[i] = (sm.red[t][0][col] + sm.red[t][1][col] + sm.red[t][2][col] + sm.red[t][3][col]) * inv_sqrt_d;
         float sq = oc[i] * oc[i];
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, off);
@@ -563,7 +576,9 @@ void launch_nj(const DecRecArgs& a, int T, hipStream_t st) {
         KraterPrefetch ahead;
         ahead.p[0] = (const uint8_t*) a.next_w; ahead.bytes[0] = (uint32_t) a.next_bytes;
         const dim3 wide((unsigned) (a.h_v + krater_prefetch_blocks(ahead)));
-        if (a.n_embd == 2048) krater_gdn_rec_kernel<MAXT, 8><<<wide, block, 0, st>>>(a, T, ahead);
+        if (a.n_embd == 2048 && a.h_v == 32 && a.h_k == 16 && gpu::is_gfx1150())
+            krater_gdn_rec_kernel<MAXT, 8, true><<<wide, block, 0, st>>>(a, T, ahead);
+        else if (a.n_embd == 2048) krater_gdn_rec_kernel<MAXT, 8><<<wide, block, 0, st>>>(a, T, ahead);
         else krater_gdn_rec_kernel<MAXT, 10><<<wide, block, 0, st>>>(a, T, ahead);
         return;
     }
